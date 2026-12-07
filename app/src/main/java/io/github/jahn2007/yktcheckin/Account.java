@@ -1,7 +1,5 @@
 package io.github.jahn2007.yktcheckin;
 
-import androidx.annotation.NonNull;
-
 record Account(String id, Server server, String login, String password, String alias,
                String session, String uid, String name, long checkedAt) {
 
@@ -19,7 +17,7 @@ record Account(String id, Server server, String login, String password, String a
             this.host = host;
         }
 
-        @NonNull @Override public String toString() {
+        @Override public String toString() {
             return label + " · " + host;
         }
     }

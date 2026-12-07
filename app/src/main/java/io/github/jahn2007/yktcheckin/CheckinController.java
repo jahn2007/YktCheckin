@@ -41,7 +41,7 @@ final class CheckinController {
 
         Row(Account account) {
             this.account = account;
-            sessionStatus = account.session().isEmpty() ? "未登录" : "已保存会话";
+            sessionStatus = account.signedOut() ? "已退出登录" : account.session().isEmpty() ? "未登录" : "已保存会话";
         }
     }
 
@@ -104,7 +104,7 @@ final class CheckinController {
         if (old != null && old.busy) return false;
         for (Row row : rows.values()) {
             Account other = row.account;
-            if (!other.id().equals(account.id()) && account.server() == other.server()
+            if (!account.login().isEmpty() && !other.id().equals(account.id()) && account.server() == other.server()
                     && account.login().equals(other.login())) return false;
         }
         rows.put(account.id(), new Row(account));
@@ -127,7 +127,7 @@ final class CheckinController {
             Row row = row(id);
             if (row == null || row.busy || row.challenge != null) continue;
             if (row.account.session().isEmpty()) {
-                row.sessionStatus = "未登录";
+                row.sessionStatus = row.account.signedOut() ? "已退出登录" : "未登录";
                 continue;
             }
             Account account = row.account;
@@ -144,14 +144,59 @@ final class CheckinController {
     void repair(List<String> ids) {
         for (String id : ids) {
             Row row = row(id);
-            if (row == null || row.busy || row.challenge != null || !row.account.session().isEmpty()) continue;
+            if (row == null || row.busy || row.challenge != null || !row.account.session().isEmpty()
+                    || !row.account.hasCredentials()) continue;
             login(row, null);
         }
     }
 
     void login(String id) {
         Row row = row(id);
-        if (row != null && !row.busy && row.challenge == null) login(row, null);
+        if (row != null && !row.busy && row.challenge == null && row.account.hasCredentials()) login(row, null);
+    }
+
+    boolean beginWebLogin(String id) {
+        Row row = row(id);
+        if (row == null || row.busy) return false;
+        row.busy = true;
+        changed.run();
+        return true;
+    }
+
+    void finishWebLogin(String id, String session) {
+        Row row = row(id);
+        if (closed || row == null) return;
+        row.busy = false;
+        if (session == null) {
+            changed.run();
+            return;
+        }
+        Account account = row.account;
+        row.sessionStatus = "正在验证网页会话";
+        run(row, () -> api.acceptSession(account, session), result -> saveLogin(row, result), error -> {
+            row.sessionStatus = "网页会话未保存 · " + errorText(error);
+            row.loginRejected = true;
+            if (row.challenge == null) finishWaiting(row, row.sessionStatus);
+        });
+    }
+
+    void logout(String id) {
+        Row row = row(id);
+        if (row == null || row.busy || row.account.session().isEmpty()) return;
+        Account account = row.account;
+        row.sessionStatus = "正在退出登录";
+        run(row, () -> { api.logout(account); return true; }, ignored -> saveLogout(row, "已退出登录"),
+                error -> saveLogout(row, "已退出本地 · " + errorText(error)));
+    }
+
+    private void saveLogout(Row row, String status) {
+        row.account = row.account.withSession("", true);
+        row.sessionStatus = status;
+        row.challenge = null;
+        row.loginRejected = false;
+        finishWaiting(row, "账号已退出登录");
+        persist();
+        log.accept("退出登录 / " + shortId(row.account.id()) + " / " + status);
     }
 
     void completeChallenge(String id, RainApi.Challenge expected, RainApi.Proof proof) {
@@ -165,26 +210,33 @@ final class CheckinController {
         Account account = row.account;
         row.loginRejected = false;
         row.sessionStatus = "正在登录";
-        run(row, () -> api.login(account, proof), login -> {
-            for (Row other : rows.values()) {
-                if (other != row && other.account.server() == account.server()
-                        && other.account.uid().equals(login.profile().uid())) {
-                    row.sessionStatus = "该服务器已有相同 UID 的账号";
-                    row.loginRejected = true;
-                    return;
-                }
-            }
-            row.account = account.authenticated(login.session(), login.profile());
-            row.sessionStatus = "会话有效";
-            persist();
-            useLatestPending(row, "登录完成后使用最新码");
-        }, error -> {
-            sessionError(row, error);
+        run(row, () -> api.login(account, proof), login -> saveLogin(row, login), error -> {
+            row.sessionStatus = errorText(error);
+            if (error instanceof RainApi.Problem problem) row.challenge = problem.challenge;
             if (row.challenge == null) {
                 row.loginRejected = error instanceof RainApi.Problem;
                 finishWaiting(row, errorText(error));
             }
         });
+    }
+
+    private void saveLogin(Row row, RainApi.Login login) {
+        Account account = row.account;
+        for (Row other : rows.values()) {
+            if (other != row && other.account.server() == account.server()
+                    && other.account.uid().equals(login.profile().uid())) {
+                row.sessionStatus = "该服务器已有相同 UID 的账号";
+                row.loginRejected = true;
+                finishWaiting(row, row.sessionStatus);
+                return;
+            }
+        }
+        row.challenge = null;
+        row.loginRejected = false;
+        row.account = account.authenticated(login.session(), login.profile());
+        row.sessionStatus = "会话有效";
+        persist();
+        useLatestPending(row, "登录完成后使用最新码");
     }
 
     private void sessionError(Row row, Exception error) {
@@ -232,13 +284,11 @@ final class CheckinController {
         for (String id : batch.accounts) {
             Row row = row(id);
             Deque<Task> queue = batch.pending.get(id);
-            if (row.loginRejected && row.account.session().isEmpty()) {
-                result(batch, round, row, Status.SKIPPED, "需重新登录");
-                continue;
-            }
-            if (row.challenge != null) {
+            if (row.challenge != null || !row.busy && row.account.session().isEmpty()
+                    && (row.loginRejected || row.account.signedOut() || !row.account.hasCredentials())) {
                 while (!queue.isEmpty()) {
-                    result(batch, queue.removeFirst().round(), row, Status.SKIPPED, "等待人工验证");
+                    String reason = row.challenge != null ? "等待人工验证" : "等待重新登录";
+                    result(batch, queue.removeFirst().round(), row, Status.SKIPPED, reason);
                 }
             }
             if (queue.size() >= MAX_PENDING) {
@@ -255,7 +305,7 @@ final class CheckinController {
         if (queue == null || queue.isEmpty() || row.busy || row.challenge != null) return;
         Account account = row.account;
         if (account.session().isEmpty()) {
-            if (!row.loginRejected) login(row, null);
+            if (!row.loginRejected && !account.signedOut() && account.hasCredentials()) login(row, null);
             return;
         }
         Task task = queue.removeFirst();
@@ -284,7 +334,7 @@ final class CheckinController {
             if (batch == active) useLatestPending(row, "失败后使用最新码重试");
             if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.EXPIRED) {
                 sessionError(row, p);
-                if (batch == active && !active.stopped) login(row, null);
+                if (batch == active && !active.stopped && row.account.hasCredentials()) login(row, null);
             }
         });
     }

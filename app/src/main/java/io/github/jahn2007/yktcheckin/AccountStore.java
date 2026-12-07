@@ -26,7 +26,8 @@ final class AccountStore {
                 accounts.add(new Account(row.getString("id"),
                         Account.Server.valueOf(row.getString("server")), row.getString("login"),
                         row.getString("password"), row.optString("alias"), row.optString("session"),
-                        row.optString("uid"), row.optString("name"), row.optLong("checkedAt")));
+                        row.optString("uid"), row.optString("name"), row.optLong("checkedAt"),
+                        row.optBoolean("signedOut")));
             }
         } catch (JSONException | IllegalArgumentException ignored) {
             // Preserve rows already read if a persisted record is malformed.
@@ -42,7 +43,7 @@ final class AccountStore {
                         .put("login", account.login()).put("password", account.password())
                         .put("alias", account.alias()).put("session", account.session())
                         .put("uid", account.uid()).put("name", account.name())
-                        .put("checkedAt", account.checkedAt()));
+                        .put("checkedAt", account.checkedAt()).put("signedOut", account.signedOut()));
             }
         } catch (JSONException e) {
             throw new IllegalStateException(e);

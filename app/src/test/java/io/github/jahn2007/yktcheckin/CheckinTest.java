@@ -120,6 +120,84 @@ public class CheckinTest {
         assertEquals(CheckinController.Status.OK, controller.batch().recent.getFirst().results.get(a.id()).status());
     }
 
+    @Test public void actualCaptchaErrorUsesWebLoginAndResumesLatestRound() throws Exception {
+        Account a = account("alpha", "", "1");
+        CheckinController controller = controller(a);
+        controller.start(Arrays.asList(a.id()));
+        respond("{\"code\":50046,\"msg\":\"验证码错误\",\"data\":{}}");
+        controller.scanned("first");
+        drain();
+        assertEquals("", controller.row(a.id()).challenge.appId());
+        assertTrue(controller.row(a.id()).sessionStatus.contains("验证码错误"));
+
+        assertTrue(controller.beginWebLogin(a.id()));
+        controller.scanned("new");
+        respond("{\"data\":{\"user_profile\":{\"user_id\":1}}}");
+        scanSuccess("lesson");
+        respond("{\"code\":0,\"data\":{\"lessonToken\":\"token\"}}");
+        controller.finishWebLogin(a.id(), "web-session");
+        drain();
+
+        assertEquals(4, server.getRequestCount());
+        server.takeRequest();
+        assertEquals("sessionid=web-session", server.takeRequest().getHeader("Cookie"));
+        assertEquals("{\"url\":\"new\"}", server.takeRequest().getBody().readUtf8());
+        assertEquals("web-session", controller.row(a.id()).account.session());
+        assertEquals(CheckinController.Status.OK, controller.batch().recent.getFirst().results.get(a.id()).status());
+    }
+
+    @Test public void explicitLogoutKeepsCredentialsButDoesNotAutomaticallySignBackIn() throws Exception {
+        Account a = account("alpha", "session-a", "1");
+        CheckinController controller = controller(a);
+        respond("{\"code\":0}");
+        controller.logout(a.id());
+        drain();
+        assertEquals(1, server.getRequestCount());
+        RecordedRequest logout = server.takeRequest();
+        assertEquals("/api/v3/user/logout", logout.getPath());
+        assertEquals("sessionid=session-a", logout.getHeader("Cookie"));
+        Account stored = controller.row(a.id()).account;
+        assertTrue(stored.signedOut());
+        assertEquals("", stored.session());
+        assertEquals(a.password(), stored.password());
+        controller.start(Arrays.asList(a.id()));
+        controller.scanned("code");
+        drain();
+        assertEquals(1, server.getRequestCount());
+    }
+
+    @Test public void userInfoStatus50000ClearsInvalidSession() {
+        Account a = account("alpha", "stale", "1");
+        CheckinController controller = controller(a);
+        respond("{\"msg\":\"\",\"code\":50000,\"data\":{}}");
+        controller.probe(Arrays.asList(a.id()));
+        drain();
+        assertEquals("", controller.row(a.id()).account.session());
+        assertTrue(controller.row(a.id()).sessionStatus.contains("会话失效"));
+    }
+
+    @Test public void onlySuccessfulScanProducesOneCheckinForTheReturnedLesson() throws Exception {
+        Account a = account("alpha", "web-session", "1");
+        CheckinController controller = controller(a);
+        controller.start(Arrays.asList(a.id()));
+        respond("{\"code\":0,\"data\":{\"type\":\"login\",\"value\":\"999\"}}");
+        controller.scanned("not-a-lesson");
+        drain();
+        assertEquals(1, server.getRequestCount());
+        scanSuccess("123456");
+        respond("{\"code\":31,\"msg\":\"DYNAMIC QR CHECK IN REFUSED\"}");
+        controller.scanned("lesson-code");
+        drain();
+        assertEquals(3, server.getRequestCount());
+        server.takeRequest();
+        server.takeRequest();
+        RecordedRequest submit = server.takeRequest();
+        assertEquals("/api/v3/lesson/checkin", submit.getPath());
+        assertEquals("sessionid=web-session", submit.getHeader("Cookie"));
+        assertEquals("123456", new org.json.JSONObject(submit.getBody().readUtf8()).getString("lessonId"));
+        assertTrue(controller.batch().recent.getFirst().results.get(a.id()).message().contains("DYNAMIC QR CHECK IN REFUSED"));
+    }
+
     private CheckinController controller(Account... accounts) {
         return new CheckinController(Arrays.asList(accounts), api, work::addLast, Runnable::run,
                 () -> {}, ignored -> {}, ignored -> {});
@@ -130,7 +208,7 @@ public class CheckinTest {
     }
 
     private static Account account(String id, String sid, String uid) {
-        return new Account(id, Account.Server.STANDARD, id, "pw", "", sid, uid, "", 0);
+        return new Account(id, Account.Server.STANDARD, id, "pw", "", sid, uid, "", 0, false);
     }
 
     private void respond(String json) {

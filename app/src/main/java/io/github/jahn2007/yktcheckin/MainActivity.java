@@ -3,6 +3,7 @@ package io.github.jahn2007.yktcheckin;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -71,6 +72,7 @@ public final class MainActivity extends Activity {
     private Button selectButton;
     private BarcodeView camera;
     private AlertDialog humanDialog;
+    private Dialog webLoginDialog;
     private boolean showingScan;
     private boolean startingScan;
     private boolean cameraFailed;
@@ -263,13 +265,27 @@ public final class MainActivity extends Activity {
         if (!scanPage && account.checkedAt() > 0) identity += " · " + time(account.checkedAt());
         card.addView(caption(identity), spaced(-1, -2, 4, 0));
         if (scanPage && !row.lastResult.isEmpty()) card.addView(caption(row.lastResult), spaced(-1, -2, 4, 0));
-        if (row.challenge != null) {
-            card.addView(button("去验证", true, () -> verify(row)), spaced(-1, -2, 6, 0));
-        } else if (!scanPage || row.loginRejected) {
-            Button login = button(account.session().isEmpty() ? "登录" : "重新登录", false,
-                    () -> controller.login(account.id()));
-            login.setEnabled(!row.busy);
-            card.addView(login, spaced(-2, -2, 4, 0));
+        if (!scanPage || account.session().isEmpty() || row.challenge != null) {
+            LinearLayout loginActions = horizontal();
+            if (row.challenge != null) {
+                Button verify = button("去验证", true, () -> verify(row));
+                verify.setEnabled(!row.busy);
+                loginActions.addView(verify, half(0));
+            } else if (account.hasCredentials() && account.session().isEmpty()) {
+                Button login = button("账密登录", false, () -> controller.login(account.id()));
+                login.setEnabled(!row.busy);
+                loginActions.addView(login, half(0));
+            }
+            if (account.session().isEmpty() || row.challenge != null) {
+                Button scanLogin = button("扫码登录", false, () -> openWebLogin(account));
+                scanLogin.setEnabled(!row.busy);
+                loginActions.addView(scanLogin, half(loginActions.getChildCount() == 0 ? 0 : 8));
+            } else if (!scanPage) {
+                Button logout = button("退出登录", false, () -> controller.logout(account.id()));
+                logout.setEnabled(!row.busy);
+                loginActions.addView(logout, half(0));
+            }
+            card.addView(loginActions, spaced(-1, -2, 6, 0));
         }
         return card;
     }
@@ -334,18 +350,29 @@ public final class MainActivity extends Activity {
                         refresh();
                     } else toast("此账号正在处理，请稍后再试");
                 }).show());
+        else builder.setNeutralButton("扫码登录", (dialog, which) -> {
+            Account.Server chosen = (Account.Server) server.getSelectedItem();
+            Account account = new Account(UUID.randomUUID().toString(), chosen, "", "",
+                    alias.getText().toString().trim(), "", "", "", 0, false);
+            if (controller.put(account)) {
+                selected.add(account.id());
+                openWebLogin(account);
+            }
+        });
         AlertDialog dialog = builder.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String login = user.getText().toString().trim();
             String pwd = password.getText().toString();
-            if (login.isEmpty()) { user.setError("请输入手机号"); return; }
-            if (pwd.isEmpty()) { password.setError("请输入密码"); return; }
+            boolean qrOnly = old != null && old.login().isEmpty() && login.isEmpty() && pwd.isEmpty();
+            if (!qrOnly && login.isEmpty()) { user.setError("请输入手机号"); return; }
+            if (!qrOnly && pwd.isEmpty()) { password.setError("请输入密码"); return; }
             Account.Server chosen = (Account.Server) server.getSelectedItem();
             boolean same = old != null && old.server() == chosen && old.login().equals(login);
             boolean keepSession = same && old.password().equals(pwd);
             Account account = new Account(old == null ? UUID.randomUUID().toString() : old.id(), chosen, login,
                     pwd, alias.getText().toString().trim(), keepSession ? old.session() : "",
-                    same ? old.uid() : "", same ? old.name() : "", keepSession ? old.checkedAt() : 0);
+                    same ? old.uid() : "", same ? old.name() : "", keepSession ? old.checkedAt() : 0,
+                    same && old.signedOut());
             if (!controller.put(account)) { toast("账号已存在或正在处理"); return; }
             if (old == null) selected.add(account.id());
             dialog.dismiss();
@@ -364,18 +391,26 @@ public final class MainActivity extends Activity {
 
     private void verify(CheckinController.Row row) {
         RainApi.Challenge expected = row.challenge;
-        if (expected == null || humanDialog != null && humanDialog.isShowing()) return;
+        if (expected == null || loginDialogOpen()) return;
         if (expected.appId().isEmpty()) {
-            new AlertDialog.Builder(this).setTitle("登录需要人工验证").setMessage(row.sessionStatus
-                            + "。服务器响应未提供可用于展示腾讯验证的 CaptchaAppId。")
-                    .setPositiveButton("重新请求登录", (dialog, which) -> {
-                        row.challenge = null;
-                        controller.login(row.account.id());
-                    }).setNegativeButton("关闭", null).show();
+            openWebLogin(row.account);
             return;
         }
         humanDialog = CaptchaDialog.show(this, expected.appId(), proof ->
                 controller.completeChallenge(row.account.id(), expected, proof));
+    }
+
+    private boolean loginDialogOpen() {
+        return humanDialog != null && humanDialog.isShowing()
+                || webLoginDialog != null && webLoginDialog.isShowing();
+    }
+
+    private void openWebLogin(Account account) {
+        if (loginDialogOpen() || !controller.beginWebLogin(account.id())) return;
+        webLoginDialog = WebLoginDialog.show(this, account.server(), session -> {
+            webLoginDialog = null;
+            controller.finishWebLogin(account.id(), session);
+        });
     }
 
     private void showResults() {
@@ -472,6 +507,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (humanDialog != null && humanDialog.isShowing()) humanDialog.dismiss();
+        if (webLoginDialog != null && webLoginDialog.isShowing()) webLoginDialog.dismiss();
         releaseCamera();
         controller.close();
         workers.shutdownNow();

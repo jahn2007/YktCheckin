@@ -18,6 +18,8 @@ import okhttp3.Response;
 final class RainApi {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final int NO_CODE = Integer.MIN_VALUE;
+    private static final int CAPTCHA_ERROR = 50046;
+    private static final int USER_INFO_SESSION_ERROR = 50000;
 
     interface Trace {
         void response(String stage, String accountId, int http, Integer code, long milliseconds);
@@ -52,6 +54,16 @@ final class RainApi {
 
         String message() {
             return json.optString("msg", json.optString("message", ""));
+        }
+
+        String statusWithReason() {
+            // Only known messages enter shareable logs. Arbitrary response text can contain user data.
+            String reason = switch (message()) {
+                case "验证码错误", "密码错误", "账号或密码错误", "账号不存在", "二维码过期", "二维码已过期",
+                     "LESSON_END", "DYNAMIC QR CHECK IN REFUSED" -> " / " + message();
+                default -> "";
+            };
+            return status() + reason;
         }
 
         boolean ok() { return response.isSuccessful() && code() == 0; }
@@ -90,7 +102,9 @@ final class RainApi {
     Profile probe(Account account) throws IOException, Problem {
         if (account.session().isEmpty()) throw new Problem(Failure.EXPIRED, "尚无会话");
         Reply reply = request(account, account.session(), "会话检查", "v/course_meta/user_info", null);
-        if (reply.expired()) throw new Problem(Failure.EXPIRED, "会话失效");
+        if (reply.expired() || (reply.response().isSuccessful() && reply.code() == USER_INFO_SESSION_ERROR)) {
+            throw new Problem(Failure.EXPIRED, "会话失效（" + reply.status() + "）");
+        }
         JSONObject data = reply.data();
         JSONObject profile = data == null ? null : data.optJSONObject("user_profile");
         String uid = profile == null ? "" : string(profile, "user_id");
@@ -113,26 +127,39 @@ final class RainApi {
                 if (!cookie.name().equals("sessionid") || cookie.value().isEmpty()
                         || cookie.expiresAt() <= System.currentTimeMillis()) continue;
                 String session = cookie.value();
-                Account candidate = new Account(account.id(), account.server(), account.login(),
-                        account.password(), account.alias(), session, account.uid(), account.name(), 0);
-                return new Login(session, probe(candidate));
+                return acceptSession(account, session);
             }
         }
 
         Challenge challenge = challenge(reply);
         if (challenge != null) {
-            throw new Problem(Failure.CHALLENGE, "登录需要人工验证（" + reply.status() + "）", challenge);
+            throw new Problem(Failure.CHALLENGE, "登录需要人工验证（" + reply.statusWithReason() + "）", challenge);
         }
-        throw new Problem(Failure.REJECTED, "未取得登录会话（" + reply.status() + "）");
+        throw new Problem(Failure.REJECTED, "未取得登录会话（" + reply.statusWithReason() + "）");
+    }
+
+    Login acceptSession(Account account, String session) throws IOException, Problem {
+        return new Login(session, probe(account.withSession(session, false)));
+    }
+
+    void logout(Account account) throws IOException, Problem {
+        if (account.session().isEmpty()) return;
+        Reply reply = request(account, account.session(), "退出登录", "api/v3/user/logout", json());
+        if (!reply.expired() && !reply.ok() && reply.response().code() != 204
+                && !(reply.response().isSuccessful() && reply.json().optBoolean("success"))) {
+            throw new Problem(Failure.REJECTED, "服务端退出未确认（" + reply.statusWithReason() + "）");
+        }
     }
 
     String scan(Account account, String qr) throws IOException, Problem {
         Reply reply = request(account, account.session(), "二维码解析", "api/v3/app/scan", json("url", qr));
         if (reply.expired()) throw new Problem(Failure.EXPIRED, "解析时会话失效");
-        if (!reply.ok()) throw new Problem(Failure.REJECTED, "二维码解析失败（" + reply.status() + "）");
+        if (!reply.ok()) throw new Problem(Failure.REJECTED, "二维码解析失败（" + reply.statusWithReason() + "）");
         JSONObject data = reply.data();
         String value = string(data, "value");
-        if (!"checkin".equals(string(data, "type")) || value.isEmpty()) {
+        String type = string(data, "type");
+        if (value.isEmpty() || !("checkin".equalsIgnoreCase(type)
+                || (type.isEmpty() && value.matches("[0-9]+")))) {
             throw new Problem(Failure.RESPONSE, "二维码没有返回签到课堂");
         }
         return value;
@@ -144,7 +171,8 @@ final class RainApi {
         if (reply.expired()) throw new Problem(Failure.EXPIRED, "签到时会话失效");
         if (reply.ok()) {
             // The reference response carries a classroom token when the server grants admission.
-            return string(reply.data(), "lessonToken").isEmpty() ? Admission.SUBMITTED : Admission.ADMITTED;
+            String token = string(reply.data(), "lessonToken");
+            return token.isEmpty() ? Admission.SUBMITTED : Admission.ADMITTED;
         }
         if (reply.response().isSuccessful()) {
             if (reply.message().contains("已参加") || reply.message().contains("已加入课堂")) {
@@ -152,7 +180,7 @@ final class RainApi {
             }
             if (reply.message().contains("已签到")) return Admission.ALREADY_SIGNED;
         }
-        throw new Problem(Failure.REJECTED, "签到未确认（" + reply.status() + "）");
+        throw new Problem(Failure.REJECTED, "签到未确认（" + reply.statusWithReason() + "）");
     }
 
     private Reply request(Account account, String session, String stage, String path, JSONObject body)
@@ -189,7 +217,7 @@ final class RainApi {
         String appId = captchaAppId(config);
         if (appId.isEmpty()) appId = captchaAppId(data);
         if (appId.isEmpty()) appId = captchaAppId(reply.json());
-        if (!appId.isEmpty() || config != null || reply.message().contains("人机")
+        if (reply.code() == CAPTCHA_ERROR || !appId.isEmpty() || config != null || reply.message().contains("人机")
                 || reply.message().contains("腾讯验证码") || reply.message().contains("图形验证码")
                 || (data != null && data.optBoolean("needCaptcha"))) {
             return new Challenge(appId);

@@ -1,7 +1,7 @@
 package io.github.jahn2007.yktcheckin;
 
 record Account(String id, Server server, String login, String password, String alias,
-               String session, String uid, String name, long checkedAt) {
+               String session, String uid, String name, long checkedAt, boolean signedOut) {
 
     enum Server {
         STANDARD("雨课堂", "www.yuketang.cn"),
@@ -31,10 +31,16 @@ record Account(String id, Server server, String login, String password, String a
 
     Account authenticated(String sid, RainApi.Profile profile) {
         return new Account(id, server, login, password, alias, sid, profile.uid(),
-                profile.name(), System.currentTimeMillis());
+                profile.name(), System.currentTimeMillis(), false);
     }
 
     Account withoutSession() {
-        return new Account(id, server, login, password, alias, "", uid, name, 0);
+        return withSession("", signedOut);
     }
+
+    Account withSession(String sid, boolean signedOut) {
+        return new Account(id, server, login, password, alias, sid, uid, name, 0, signedOut);
+    }
+
+    boolean hasCredentials() { return !login.isEmpty() && !password.isEmpty(); }
 }

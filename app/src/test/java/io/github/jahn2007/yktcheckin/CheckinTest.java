@@ -103,6 +103,23 @@ public class CheckinTest {
         assertEquals(RainApi.Failure.IDENTITY, problem.kind);
     }
 
+    @Test public void failedAccountRetriesWithNewestAlreadyCapturedCode() throws Exception {
+        Account a = account("alpha", "session-a", "1");
+        CheckinController controller = controller(a);
+        controller.start(Arrays.asList(a.id()));
+        respond("{\"code\":42,\"msg\":\"二维码过期\"}");
+        scanSuccess("lesson");
+        respond("{\"code\":0,\"data\":{\"lessonToken\":\"token\"}}");
+        controller.scanned("expired");
+        controller.scanned("middle");
+        controller.scanned("latest");
+        drain();
+        server.takeRequest();
+        assertEquals("{\"url\":\"latest\"}", server.takeRequest().getBody().readUtf8());
+        assertEquals(3, server.getRequestCount());
+        assertEquals(CheckinController.Status.OK, controller.batch().recent.getFirst().results.get(a.id()).status());
+    }
+
     private CheckinController controller(Account... accounts) {
         return new CheckinController(Arrays.asList(accounts), api, work::addLast, Runnable::run,
                 () -> {}, ignored -> {}, ignored -> {});

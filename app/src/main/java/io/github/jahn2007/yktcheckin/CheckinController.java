@@ -177,13 +177,7 @@ final class CheckinController {
             row.account = account.authenticated(login.session(), login.profile());
             row.sessionStatus = "会话有效";
             persist();
-            Deque<Task> queue = currentQueue(row);
-            if (queue != null) {
-                while (queue.size() > 1) {
-                    Task older = queue.removeFirst();
-                    result(batch, older.round(), row, Status.SKIPPED, "登录完成后使用最新码");
-                }
-            }
+            useLatestPending(row, "登录完成后使用最新码");
         }, error -> {
             sessionError(row, error);
             if (row.challenge == null) {
@@ -280,13 +274,25 @@ final class CheckinController {
             } catch (java.io.IOException e) {
                 return new Outcome(Status.UNCONFIRMED, "签到请求结果未知（" + e.getClass().getSimpleName() + "）");
             }
-        }, outcome -> result(active, task.round(), row, outcome.status(), outcome.message()), error -> {
+        }, outcome -> {
+            result(active, task.round(), row, outcome.status(), outcome.message());
+            if (batch == active && outcome.status() == Status.UNCONFIRMED) {
+                useLatestPending(row, "继续使用最新码");
+            }
+        }, error -> {
             result(active, task.round(), row, Status.FAILED, errorText(error));
+            if (batch == active) useLatestPending(row, "失败后使用最新码重试");
             if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.EXPIRED) {
                 sessionError(row, p);
                 if (batch == active && !active.stopped) login(row, null);
             }
         });
+    }
+
+    private void useLatestPending(Row row, String reason) {
+        Deque<Task> queue = currentQueue(row);
+        if (queue == null) return;
+        while (queue.size() > 1) result(batch, queue.removeFirst().round(), row, Status.SKIPPED, reason);
     }
 
     private void finishWaiting(Row row, String reason) {

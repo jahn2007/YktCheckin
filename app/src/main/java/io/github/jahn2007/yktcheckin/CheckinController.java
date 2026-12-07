@@ -38,6 +38,7 @@ final class CheckinController {
         int lastResultRound;
         RainApi.Challenge challenge;
         boolean loginRejected;
+        boolean checkinAuthRejected;
 
         Row(Account account) {
             this.account = account;
@@ -234,6 +235,7 @@ final class CheckinController {
         row.challenge = null;
         row.loginRejected = false;
         row.account = account.authenticated(login.session(), login.csrf(), login.profile());
+        row.checkinAuthRejected = false;
         row.sessionStatus = "会话有效";
         persist();
         useLatestPending(row, "登录完成后使用最新码");
@@ -313,6 +315,7 @@ final class CheckinController {
         }
         Task task = queue.removeFirst();
         Batch active = batch;
+        boolean checkSessionOnRejection = !row.checkinAuthRejected;
         run(row, () -> {
             if (active.stopped) return new Outcome(Status.SKIPPED, "扫描已结束");
             String lesson = api.scan(account, task.qr());
@@ -324,6 +327,22 @@ final class CheckinController {
                     case SUBMITTED -> new Outcome(Status.UNCONFIRMED, "签到已提交，未返回课堂令牌");
                     case ALREADY_SIGNED -> new Outcome(Status.UNCONFIRMED, "服务端提示已签到，入课待确认");
                 };
+            } catch (RainApi.Problem problem) {
+                if (problem.kind != RainApi.Failure.CHECKIN_AUTH || !checkSessionOnRejection || active.stopped) {
+                    throw problem;
+                }
+                try {
+                    api.probe(account);
+                } catch (RainApi.Problem probeFailure) {
+                    if (probeFailure.kind == RainApi.Failure.EXPIRED || probeFailure.kind == RainApi.Failure.IDENTITY) {
+                        throw probeFailure;
+                    }
+                    throw problem;
+                } catch (java.io.IOException ignored) {
+                    throw problem;
+                }
+                throw new RainApi.Problem(RainApi.Failure.CHECKIN_AUTH,
+                        problem.getMessage() + "；账号会话检查通过");
             } catch (java.io.IOException e) {
                 return new Outcome(Status.UNCONFIRMED, "签到请求结果未知（" + e.getClass().getSimpleName() + "）");
             }
@@ -335,9 +354,14 @@ final class CheckinController {
         }, error -> {
             result(active, task.round(), row, Status.FAILED, errorText(error));
             if (batch == active) useLatestPending(row, "失败后使用最新码重试");
-            if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.EXPIRED) {
+            if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.CHECKIN_AUTH) {
+                row.checkinAuthRejected = true;
+                row.sessionStatus = "当前会话被签到接口拒绝";
+            } else if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.EXPIRED) {
                 sessionError(row, p);
                 if (batch == active && !active.stopped && row.account.hasCredentials()) login(row, null);
+            } else if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.IDENTITY) {
+                sessionError(row, p);
             }
         });
     }

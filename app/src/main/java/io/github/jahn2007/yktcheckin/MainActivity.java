@@ -265,7 +265,7 @@ public final class MainActivity extends Activity {
         if (!scanPage && account.checkedAt() > 0) identity += " · " + time(account.checkedAt());
         card.addView(caption(identity), spaced(-1, -2, 4, 0));
         if (scanPage && !row.lastResult.isEmpty()) card.addView(caption(row.lastResult), spaced(-1, -2, 4, 0));
-        if (!scanPage || account.session().isEmpty() || row.challenge != null) {
+        if (!scanPage || account.session().isEmpty() || row.challenge != null || row.checkinAuthRejected) {
             LinearLayout loginActions = horizontal();
             if (row.challenge != null) {
                 Button verify = button("去验证", true, () -> verify(row));
@@ -284,6 +284,11 @@ public final class MainActivity extends Activity {
                 Button logout = button("退出登录", false, () -> controller.logout(account.id()));
                 logout.setEnabled(!row.busy);
                 loginActions.addView(logout, half(0));
+            }
+            if (row.checkinAuthRejected && !account.session().isEmpty() && row.challenge == null) {
+                Button loginAgain = button("重新网页登录", false, () -> openWebLogin(account));
+                loginAgain.setEnabled(!row.busy);
+                loginActions.addView(loginAgain, half(loginActions.getChildCount() == 0 ? 0 : 8));
             }
             card.addView(loginActions, spaced(-1, -2, 6, 0));
         }

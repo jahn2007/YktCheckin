@@ -26,7 +26,7 @@ final class RainApi {
         void response(String stage, String accountId, int http, Integer code, long milliseconds);
     }
 
-    enum Failure { EXPIRED, IDENTITY, CHALLENGE, REJECTED, RESPONSE }
+    enum Failure { EXPIRED, IDENTITY, CHALLENGE, CHECKIN_AUTH, REJECTED, RESPONSE }
     enum Admission { ADMITTED, ALREADY_ADMITTED, SUBMITTED, ALREADY_SIGNED }
 
     record Profile(String uid, String name) {}
@@ -186,7 +186,9 @@ final class RainApi {
             reply = request(account, account.session(), "课堂签到提交", "api/v3/lesson/checkin",
                     json("source", 21, "lessonId", lessonId, "joinIfNotIn", true));
         }
-        if (reply.expired()) throw new Problem(Failure.EXPIRED, "签到时会话未获认证（" + reply.statusWithReason() + "）");
+        if (reply.expired()) {
+            throw new Problem(Failure.CHECKIN_AUTH, "签到接口拒绝当前会话（" + reply.statusWithReason() + "）");
+        }
         if (reply.ok()) {
             // The reference response carries a classroom token when the server grants admission.
             String token = string(reply.data(), "lessonToken");

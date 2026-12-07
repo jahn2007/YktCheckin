@@ -226,8 +226,30 @@ public class CheckinTest {
         assertEquals(RainApi.Failure.REJECTED, generic.kind);
         respond("{\"code\":50000,\"msg\":\"UNAUTHENTICATED\",\"data\":\"\"}");
         RainApi.Problem unauthenticated = assertThrows(RainApi.Problem.class, () -> api.checkIn(a, "123", "ordinary"));
-        assertEquals(RainApi.Failure.EXPIRED, unauthenticated.kind);
+        assertEquals(RainApi.Failure.CHECKIN_AUTH, unauthenticated.kind);
         assertTrue(unauthenticated.getMessage().contains("UNAUTHENTICATED"));
+    }
+
+    @Test public void checkinAuthenticationRejectionKeepsValidSessionAndDoesNotRelogin() {
+        Account a = account("alpha", "browser-session", "1");
+        CheckinController controller = controller(a);
+        controller.start(Arrays.asList(a.id()));
+        scanSuccess("123");
+        respond("{\"code\":50000,\"msg\":\"UNAUTHENTICATED\",\"data\":\"\"}");
+        respond("{\"data\":{\"user_profile\":{\"user_id\":1}}}");
+        controller.scanned("qr-one");
+        drain();
+        assertEquals(3, server.getRequestCount());
+        assertEquals("browser-session", controller.row(a.id()).account.session());
+        assertTrue(controller.row(a.id()).checkinAuthRejected);
+        assertTrue(controller.batch().recent.getFirst().results.get(a.id()).message().contains("账号会话检查通过"));
+
+        scanSuccess("123");
+        respond("{\"code\":50000,\"msg\":\"UNAUTHENTICATED\"}");
+        controller.scanned("qr-two");
+        drain();
+        assertEquals(5, server.getRequestCount());
+        assertEquals("browser-session", controller.row(a.id()).account.session());
     }
 
     @Test public void dynamicCodeFromAnotherServerDoesNotSubmit() throws Exception {

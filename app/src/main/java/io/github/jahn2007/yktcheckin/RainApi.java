@@ -20,6 +20,7 @@ final class RainApi {
     private static final int NO_CODE = Integer.MIN_VALUE;
     private static final int CAPTCHA_ERROR = 50046;
     private static final int USER_INFO_SESSION_ERROR = 50000;
+    private static final String DYNAMIC_QR_PATH = "/api/v3/lesson/check-in/dynamic-qr-code";
 
     interface Trace {
         void response(String stage, String accountId, int http, Integer code, long milliseconds);
@@ -29,7 +30,8 @@ final class RainApi {
     enum Admission { ADMITTED, ALREADY_ADMITTED, SUBMITTED, ALREADY_SIGNED }
 
     record Profile(String uid, String name) {}
-    record Login(String session, Profile profile) {}
+    record Login(String session, String csrf, Profile profile) {}
+    record WebSession(String session, String csrf) {}
     record Proof(String ticket, String rand) {}
     record Challenge(String appId) {}
 
@@ -60,17 +62,18 @@ final class RainApi {
             // Only known messages enter shareable logs. Arbitrary response text can contain user data.
             String reason = switch (message()) {
                 case "验证码错误", "密码错误", "账号或密码错误", "账号不存在", "二维码过期", "二维码已过期",
-                     "LESSON_END", "DYNAMIC QR CHECK IN REFUSED" -> " / " + message();
+                     "LESSON_END", "UNAUTHENTICATED", "PERMISSION_DENIED", "DYNAMIC QR CHECK IN REFUSED" -> " / " + message();
                 default -> "";
             };
-            return status() + reason;
+            return status() + (reason.isEmpty() && code() == USER_INFO_SESSION_ERROR && message().trim().isEmpty()
+                    ? " / 无错误说明" : reason);
         }
 
         boolean ok() { return response.isSuccessful() && code() == 0; }
 
         boolean expired() {
             String text = message();
-            return response.code() == 401 || code() == 401 || text.contains("未登录")
+            return response.code() == 401 || code() == 401 || "UNAUTHENTICATED".equals(text) || text.contains("未登录")
                     || text.contains("请登录") || text.contains("重新登录") || text.contains("会话失效");
         }
 
@@ -127,7 +130,7 @@ final class RainApi {
                 if (!cookie.name().equals("sessionid") || cookie.value().isEmpty()
                         || cookie.expiresAt() <= System.currentTimeMillis()) continue;
                 String session = cookie.value();
-                return acceptSession(account, session);
+                return acceptSession(account, session, "");
             }
         }
 
@@ -138,8 +141,8 @@ final class RainApi {
         throw new Problem(Failure.REJECTED, "未取得登录会话（" + reply.statusWithReason() + "）");
     }
 
-    Login acceptSession(Account account, String session) throws IOException, Problem {
-        return new Login(session, probe(account.withSession(session, false)));
+    Login acceptSession(Account account, String session, String csrf) throws IOException, Problem {
+        return new Login(session, csrf, probe(account.withSession(session, csrf, false)));
     }
 
     void logout(Account account) throws IOException, Problem {
@@ -165,10 +168,25 @@ final class RainApi {
         return value;
     }
 
-    Admission checkIn(Account account, String lessonId) throws IOException, Problem {
-        Reply reply = request(account, account.session(), "签到提交", "api/v3/lesson/checkin",
-                json("source", 21, "lessonId", lessonId, "joinIfNotIn", true));
-        if (reply.expired()) throw new Problem(Failure.EXPIRED, "签到时会话失效");
+    Admission checkIn(Account account, String lessonId, String qr) throws IOException, Problem {
+        HttpUrl qrUrl = HttpUrl.parse(qr);
+        HttpUrl base = origin.apply(account.server());
+        Reply reply;
+        if (qrUrl != null && DYNAMIC_QR_PATH.equals(qrUrl.encodedPath())) {
+            if (!qrUrl.isHttps() || !account.server().host.equals(qrUrl.host()) || qrUrl.port() != 443
+                    || !qrUrl.username().isEmpty() || !qrUrl.password().isEmpty()) {
+                throw new Problem(Failure.REJECTED, "动态签到码与账号服务器不匹配");
+            }
+            if (!qrUrl.queryParameterNames().containsAll(java.util.Arrays.asList("c", "t", "s"))) {
+                throw new Problem(Failure.REJECTED, "动态签到码参数缺失");
+            }
+            HttpUrl url = base.newBuilder().encodedPath(DYNAMIC_QR_PATH).encodedQuery(qrUrl.encodedQuery()).build();
+            reply = request(account, account.session(), "动态码签到提交", url, null);
+        } else {
+            reply = request(account, account.session(), "课堂签到提交", "api/v3/lesson/checkin",
+                    json("source", 21, "lessonId", lessonId, "joinIfNotIn", true));
+        }
+        if (reply.expired()) throw new Problem(Failure.EXPIRED, "签到时会话未获认证（" + reply.statusWithReason() + "）");
         if (reply.ok()) {
             // The reference response carries a classroom token when the server grants admission.
             String token = string(reply.data(), "lessonToken");
@@ -186,12 +204,24 @@ final class RainApi {
     private Reply request(Account account, String session, String stage, String path, JSONObject body)
             throws IOException, Problem {
         HttpUrl url = origin.apply(account.server()).newBuilder().addPathSegments(path).build();
+        return request(account, session, stage, url, body);
+    }
+
+    private Reply request(Account account, String session, String stage, HttpUrl url, JSONObject body)
+            throws IOException, Problem {
         Request.Builder request = new Request.Builder().url(url)
                 .header("User-Agent", "Android").header("Accept", "application/json")
                 .header("xtua", "client=app&tag=1.3.6&platform=Android")
                 .header("xtbz", "ykt").header("x-client", "app");
         if (!session.isEmpty()) {
-            request.header("Cookie", "sessionid=" + session).header("sessionid", session);
+            String cookies = "sessionid=" + session;
+            if (!account.csrf().isEmpty()) {
+                String webOrigin = "https://" + account.server().host;
+                cookies += "; csrftoken=" + account.csrf();
+                request.header("X-CSRFToken", account.csrf()).header("Referer", webOrigin + "/v2/web/index");
+                if (body != null) request.header("Origin", webOrigin);
+            }
+            request.header("Cookie", cookies).header("sessionid", session);
             if (!account.uid().isEmpty()) request.header("x-uid", account.uid());
         }
         if (body != null) request.post(RequestBody.create(body.toString(), JSON));

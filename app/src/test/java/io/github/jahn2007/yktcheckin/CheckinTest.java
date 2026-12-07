@@ -135,14 +135,15 @@ public class CheckinTest {
         respond("{\"data\":{\"user_profile\":{\"user_id\":1}}}");
         scanSuccess("lesson");
         respond("{\"code\":0,\"data\":{\"lessonToken\":\"token\"}}");
-        controller.finishWebLogin(a.id(), "web-session");
+        controller.finishWebLogin(a.id(), new RainApi.WebSession("web-session", "browser-csrf"));
         drain();
 
         assertEquals(4, server.getRequestCount());
         server.takeRequest();
-        assertEquals("sessionid=web-session", server.takeRequest().getHeader("Cookie"));
+        assertEquals("sessionid=web-session; csrftoken=browser-csrf", server.takeRequest().getHeader("Cookie"));
         assertEquals("{\"url\":\"new\"}", server.takeRequest().getBody().readUtf8());
         assertEquals("web-session", controller.row(a.id()).account.session());
+        assertEquals("browser-csrf", controller.row(a.id()).account.csrf());
         assertEquals(CheckinController.Status.OK, controller.batch().recent.getFirst().results.get(a.id()).status());
     }
 
@@ -198,6 +199,45 @@ public class CheckinTest {
         assertTrue(controller.batch().recent.getFirst().results.get(a.id()).message().contains("DYNAMIC QR CHECK IN REFUSED"));
     }
 
+    @Test public void dynamicCodePreservesSignedQueryAndUsesOneSubmission() throws Exception {
+        Account a = account("alpha", "browser-session", "1").withSession("browser-session", "own-csrf", false);
+        CheckinController controller = controller(a);
+        controller.start(Arrays.asList(a.id()));
+        scanSuccess("123");
+        respond("{\"code\":0,\"data\":{}}");
+        String path = "/api/v3/lesson/check-in/dynamic-qr-code?c=sample%2B1&t=1234&s=sample%3D";
+        controller.scanned("https://www.yuketang.cn" + path);
+        drain();
+
+        assertEquals(2, server.getRequestCount());
+        RecordedRequest parse = server.takeRequest();
+        assertEquals("own-csrf", parse.getHeader("X-CSRFToken"));
+        RecordedRequest submit = server.takeRequest();
+        assertEquals("GET", submit.getMethod());
+        assertEquals(path, submit.getPath());
+        assertEquals("sessionid=browser-session; csrftoken=own-csrf", submit.getHeader("Cookie"));
+        assertEquals(CheckinController.Status.UNCONFIRMED, controller.batch().recent.getFirst().results.get(a.id()).status());
+    }
+
+    @Test public void unauthenticatedCheckinIsDistinctFromGeneric50000() throws Exception {
+        Account a = account("alpha", "session-a", "1");
+        respond("{\"code\":50000,\"msg\":\"\",\"data\":\"\"}");
+        RainApi.Problem generic = assertThrows(RainApi.Problem.class, () -> api.checkIn(a, "123", "ordinary"));
+        assertEquals(RainApi.Failure.REJECTED, generic.kind);
+        respond("{\"code\":50000,\"msg\":\"UNAUTHENTICATED\",\"data\":\"\"}");
+        RainApi.Problem unauthenticated = assertThrows(RainApi.Problem.class, () -> api.checkIn(a, "123", "ordinary"));
+        assertEquals(RainApi.Failure.EXPIRED, unauthenticated.kind);
+        assertTrue(unauthenticated.getMessage().contains("UNAUTHENTICATED"));
+    }
+
+    @Test public void dynamicCodeFromAnotherServerDoesNotSubmit() throws Exception {
+        Account a = account("alpha", "session-a", "1");
+        String qr = "https://pro.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?c=sample&t=1234&s=sample";
+        RainApi.Problem problem = assertThrows(RainApi.Problem.class, () -> api.checkIn(a, "123", qr));
+        assertEquals(RainApi.Failure.REJECTED, problem.kind);
+        assertEquals(0, server.getRequestCount());
+    }
+
     private CheckinController controller(Account... accounts) {
         return new CheckinController(Arrays.asList(accounts), api, work::addLast, Runnable::run,
                 () -> {}, ignored -> {}, ignored -> {});
@@ -208,7 +248,7 @@ public class CheckinTest {
     }
 
     private static Account account(String id, String sid, String uid) {
-        return new Account(id, Account.Server.STANDARD, id, "pw", "", sid, uid, "", 0, false);
+        return new Account(id, Account.Server.STANDARD, id, "pw", "", sid, uid, "", 0, false, "");
     }
 
     private void respond(String json) {

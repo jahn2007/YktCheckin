@@ -19,7 +19,7 @@ import java.util.function.Consumer;
 final class WebLoginDialog {
     private static final String LOGIN_PATH = "/v2/web";
 
-    static Dialog show(Activity activity, Account.Server server, Consumer<String> finished) {
+    static Dialog show(Activity activity, Account.Server server, Consumer<RainApi.WebSession> finished) {
         String origin = "https://" + server.host;
         String loginUrl = origin + LOGIN_PATH;
         CookieManager cookies = CookieManager.getInstance();
@@ -38,12 +38,13 @@ final class WebLoginDialog {
         web.getSettings().setUseWideViewPort(true);
         web.getSettings().setLoadWithOverviewMode(true);
 
-        String[] accepted = new String[1];
+        RainApi.WebSession[] accepted = new RainApi.WebSession[1];
         Runnable acceptIfReady = () -> {
             if (!dialog.isShowing()) return;
-            String session = sessionCookie(cookies.getCookie(loginUrl));
+            String header = cookies.getCookie(loginUrl);
+            String session = cookieValue(header, "sessionid");
             if (session.isEmpty()) return;
-            accepted[0] = session;
+            accepted[0] = new RainApi.WebSession(session, cookieValue(header, "csrftoken"));
             dialog.dismiss();
         };
         web.setWebViewClient(new WebViewClient() {
@@ -107,11 +108,12 @@ final class WebLoginDialog {
                 && (uri.getPort() == -1 || uri.getPort() == 443);
     }
 
-    static String sessionCookie(String header) {
+    static String cookieValue(String header, String name) {
         if (header == null) return "";
+        String prefix = name + "=";
         for (String pair : header.split(";")) {
             String cookie = pair.trim();
-            if (cookie.startsWith("sessionid=")) return cookie.substring("sessionid=".length());
+            if (cookie.startsWith(prefix)) return cookie.substring(prefix.length());
         }
         return "";
     }

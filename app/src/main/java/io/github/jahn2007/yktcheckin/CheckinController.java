@@ -133,7 +133,7 @@ final class CheckinController {
             Account account = row.account;
             row.sessionStatus = "正在检查会话";
             run(row, () -> api.probe(account), profile -> {
-                row.account = account.authenticated(account.session(), profile);
+                row.account = account.authenticated(account.session(), account.csrf(), profile);
                 row.sessionStatus = "会话有效";
                 persist();
             }, error -> sessionError(row, error));
@@ -163,7 +163,7 @@ final class CheckinController {
         return true;
     }
 
-    void finishWebLogin(String id, String session) {
+    void finishWebLogin(String id, RainApi.WebSession session) {
         Row row = row(id);
         if (closed || row == null) return;
         row.busy = false;
@@ -173,7 +173,7 @@ final class CheckinController {
         }
         Account account = row.account;
         row.sessionStatus = "正在验证网页会话";
-        run(row, () -> api.acceptSession(account, session), result -> saveLogin(row, result), error -> {
+        run(row, () -> api.acceptSession(account, session.session(), session.csrf()), result -> saveLogin(row, result), error -> {
             row.sessionStatus = "网页会话未保存 · " + errorText(error);
             row.loginRejected = true;
             if (row.challenge == null) finishWaiting(row, row.sessionStatus);
@@ -190,7 +190,7 @@ final class CheckinController {
     }
 
     private void saveLogout(Row row, String status) {
-        row.account = row.account.withSession("", true);
+        row.account = row.account.withSession("", "", true);
         row.sessionStatus = status;
         row.challenge = null;
         row.loginRejected = false;
@@ -233,7 +233,7 @@ final class CheckinController {
         }
         row.challenge = null;
         row.loginRejected = false;
-        row.account = account.authenticated(login.session(), login.profile());
+        row.account = account.authenticated(login.session(), login.csrf(), login.profile());
         row.sessionStatus = "会话有效";
         persist();
         useLatestPending(row, "登录完成后使用最新码");
@@ -266,7 +266,10 @@ final class CheckinController {
         batch.stopped = true;
         for (String id : batch.accounts) {
             Deque<Task> queue = batch.pending.get(id);
-            while (!queue.isEmpty()) result(batch, queue.removeFirst().round(), row(id), Status.SKIPPED, "扫描已结束");
+            Row row = row(id);
+            String waiting = waitingForLogin(row);
+            String reason = waiting.isEmpty() ? "扫描已结束" : "扫描已结束（" + waiting + "）";
+            while (!queue.isEmpty()) result(batch, queue.removeFirst().round(), row, Status.SKIPPED, reason);
         }
         batch.seen.clear();
         batch.latest = null;
@@ -284,12 +287,12 @@ final class CheckinController {
         for (String id : batch.accounts) {
             Row row = row(id);
             Deque<Task> queue = batch.pending.get(id);
-            if (row.challenge != null || !row.busy && row.account.session().isEmpty()
-                    && (row.loginRejected || row.account.signedOut() || !row.account.hasCredentials())) {
+            String waiting = waitingForLogin(row);
+            if (!waiting.isEmpty()) {
                 while (!queue.isEmpty()) {
-                    String reason = row.challenge != null ? "等待人工验证" : "等待重新登录";
-                    result(batch, queue.removeFirst().round(), row, Status.SKIPPED, reason);
+                    result(batch, queue.removeFirst().round(), row, Status.SKIPPED, waiting);
                 }
+                log.accept("第 " + round.number + " 轮 / " + shortId(id) + " / " + waiting);
             }
             if (queue.size() >= MAX_PENDING) {
                 result(batch, queue.removeFirst().round(), row, Status.SKIPPED, "等待过久，保留后续二维码");
@@ -315,7 +318,7 @@ final class CheckinController {
             String lesson = api.scan(account, task.qr());
             if (active.stopped) return new Outcome(Status.SKIPPED, "扫描已结束");
             try {
-                return switch (api.checkIn(account, lesson)) {
+                return switch (api.checkIn(account, lesson, task.qr())) {
                     case ADMITTED -> new Outcome(Status.OK, "服务端已返回课堂令牌");
                     case ALREADY_ADMITTED -> new Outcome(Status.ALREADY, "服务端提示已参加课堂");
                     case SUBMITTED -> new Outcome(Status.UNCONFIRMED, "签到已提交，未返回课堂令牌");
@@ -337,6 +340,16 @@ final class CheckinController {
                 if (batch == active && !active.stopped && row.account.hasCredentials()) login(row, null);
             }
         });
+    }
+
+    static String waitingForLogin(Row row) {
+        if (row == null) return "";
+        if (row.challenge != null) return "等待人工验证";
+        Account account = row.account;
+        if (account.session().isEmpty() && row.busy) return "等待登录完成";
+        if (account.session().isEmpty()
+                && (row.loginRejected || account.signedOut() || !account.hasCredentials())) return "等待重新登录";
+        return "";
     }
 
     private void useLatestPending(Row row, String reason) {

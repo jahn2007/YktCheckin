@@ -353,7 +353,7 @@ public final class MainActivity extends Activity {
         else builder.setNeutralButton("扫码登录", (dialog, which) -> {
             Account.Server chosen = (Account.Server) server.getSelectedItem();
             Account account = new Account(UUID.randomUUID().toString(), chosen, "", "",
-                    alias.getText().toString().trim(), "", "", "", 0, false);
+                    alias.getText().toString().trim(), "", "", "", 0, false, "");
             if (controller.put(account)) {
                 selected.add(account.id());
                 openWebLogin(account);
@@ -372,7 +372,7 @@ public final class MainActivity extends Activity {
             Account account = new Account(old == null ? UUID.randomUUID().toString() : old.id(), chosen, login,
                     pwd, alias.getText().toString().trim(), keepSession ? old.session() : "",
                     same ? old.uid() : "", same ? old.name() : "", keepSession ? old.checkedAt() : 0,
-                    same && old.signedOut());
+                    same && old.signedOut(), keepSession ? old.csrf() : "");
             if (!controller.put(account)) { toast("账号已存在或正在处理"); return; }
             if (old == null) selected.add(account.id());
             dialog.dismiss();
@@ -439,7 +439,10 @@ public final class MainActivity extends Activity {
             CheckinController.Outcome outcome = round.results.get(id);
             results.append(row == null ? CheckinController.shortId(id) : row.account.label()).append("\n");
             if (outcome != null) results.append(outcome.status().label).append(" · ").append(outcome.message());
-            else results.append(row != null && row.challenge != null ? "等待人工验证" : "处理中");
+            else {
+                String waiting = row == null ? "" : CheckinController.waitingForLogin(row);
+                results.append(waiting.isEmpty() ? "处理中" : waiting);
+            }
             results.append("\n\n");
         }
         new AlertDialog.Builder(this).setTitle(title).setMessage(results.toString().trim())

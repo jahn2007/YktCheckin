@@ -280,4 +280,22 @@ public class CheckinTest {
     private void scanSuccess(String lesson) {
         respond("{\"code\":0,\"data\":{\"type\":\"checkin\",\"value\":\"" + lesson + "\"}}");
     }
+
+    @Test public void classroomCheckinSendsJsonAndSuppliedDeviceMetadata() throws Exception {
+        java.util.Map<String, String> device = new java.util.LinkedHashMap<>();
+        device.put("brand", "Test Device");
+        device.put("systemversion", "15");
+        device.put("incremental", "test-build");
+        RainApi deviceApi = new RainApi((stage, id, http, code, elapsed) -> {}, new OkHttpClient(),
+                ignored -> server.url("/"), device);
+        respond("{\"code\":0,\"data\":{\"lessonToken\":\"token\"}}");
+        assertEquals(RainApi.Admission.ADMITTED,
+                deviceApi.checkIn(account("alpha", "session-a", "1"), "123", "ordinary"));
+        RecordedRequest request = server.takeRequest();
+        assertEquals("application/json", request.getHeader("Content-Type"));
+        assertEquals("Test Device", request.getHeader("brand"));
+        assertEquals("15", request.getHeader("systemversion"));
+        assertEquals("test-build", request.getHeader("incremental"));
+        assertNull(request.getHeader("isphysicaldevice"));
+    }
 }

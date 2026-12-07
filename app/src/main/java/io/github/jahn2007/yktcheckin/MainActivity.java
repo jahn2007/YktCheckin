@@ -14,6 +14,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
+import android.os.Build;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -82,9 +83,13 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         AccountStore store = new AccountStore(this);
         diagnostics = new Diagnostics(this);
+        java.util.Map<String, String> deviceHeaders = new java.util.LinkedHashMap<>();
+        deviceHeaders.put("brand", Build.BRAND + " " + Build.MODEL);
+        deviceHeaders.put("systemversion", Build.VERSION.RELEASE);
+        deviceHeaders.put("incremental", Build.VERSION.INCREMENTAL);
         RainApi api = new RainApi((stage, id, http, code, ms) -> diagnostics.write(stage + " / "
                 + CheckinController.shortId(id) + " / HTTP " + http
-                + (code == null ? "" : " / 业务码 " + code) + " / " + ms + " ms"));
+                + (code == null ? "" : " / 业务码 " + code) + " / " + ms + " ms"), deviceHeaders);
         controller = new CheckinController(store.load(), api, workers, this::runOnUiThread,
                 this::scheduleRefresh, store::save, diagnostics::write);
         if (savedInstanceState != null) {

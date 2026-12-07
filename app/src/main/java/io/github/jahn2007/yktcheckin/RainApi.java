@@ -4,6 +4,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -16,7 +19,7 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 
 final class RainApi {
-    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final MediaType JSON = MediaType.get("application/json");
     private static final int NO_CODE = Integer.MIN_VALUE;
     private static final int CAPTCHA_ERROR = 50046;
     private static final int USER_INFO_SESSION_ERROR = 50000;
@@ -62,7 +65,8 @@ final class RainApi {
             // Only known messages enter shareable logs. Arbitrary response text can contain user data.
             String reason = switch (message()) {
                 case "验证码错误", "密码错误", "账号或密码错误", "账号不存在", "二维码过期", "二维码已过期",
-                     "LESSON_END", "UNAUTHENTICATED", "PERMISSION_DENIED", "DYNAMIC QR CHECK IN REFUSED" -> " / " + message();
+                     "LESSON_END", "UNAUTHENTICATED", "PERMISSION_DENIED", "QR_CODE_NOT_FOUND",
+                     "DYNAMIC QR CHECK IN REFUSED" -> " / " + message();
                 default -> "";
             };
             return status() + (reason.isEmpty() && code() == USER_INFO_SESSION_ERROR && message().trim().isEmpty()
@@ -85,17 +89,24 @@ final class RainApi {
     private final Trace trace;
     private final OkHttpClient client;
     private final Function<Account.Server, HttpUrl> origin;
+    private final Map<String, String> deviceHeaders;
 
-    RainApi(Trace trace) {
+    RainApi(Trace trace, Map<String, String> deviceHeaders) {
         this(trace, new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
                 .retryOnConnectionFailure(false).callTimeout(12, TimeUnit.SECONDS).build(),
-                server -> new HttpUrl.Builder().scheme("https").host(server.host).build());
+                server -> new HttpUrl.Builder().scheme("https").host(server.host).build(), deviceHeaders);
     }
 
     RainApi(Trace trace, OkHttpClient client, Function<Account.Server, HttpUrl> origin) {
+        this(trace, client, origin, Collections.emptyMap());
+    }
+
+    RainApi(Trace trace, OkHttpClient client, Function<Account.Server, HttpUrl> origin,
+            Map<String, String> deviceHeaders) {
         this.trace = trace;
         this.client = client;
         this.origin = origin;
+        this.deviceHeaders = new java.util.LinkedHashMap<>(deviceHeaders);
     }
 
     void cancel() {
@@ -215,6 +226,10 @@ final class RainApi {
                 .header("User-Agent", "Android").header("Accept", "application/json")
                 .header("xtua", "client=app&tag=1.3.6&platform=Android")
                 .header("xtbz", "ykt").header("x-client", "app");
+        deviceHeaders.forEach((name, value) -> {
+            String ascii = value.replaceAll("[^ -~]", "").trim();
+            if (!ascii.isEmpty()) request.header(name, ascii);
+        });
         if (!session.isEmpty()) {
             String cookies = "sessionid=" + session;
             if (!account.csrf().isEmpty()) {
@@ -226,7 +241,7 @@ final class RainApi {
             request.header("Cookie", cookies).header("sessionid", session);
             if (!account.uid().isEmpty()) request.header("x-uid", account.uid());
         }
-        if (body != null) request.post(RequestBody.create(body.toString(), JSON));
+        if (body != null) request.post(RequestBody.create(body.toString().getBytes(StandardCharsets.UTF_8), JSON));
         long startedAt = System.nanoTime();
         try (Response response = client.newCall(request.build()).execute()) {
             String responseText = response.body() == null ? "" : response.body().string();
@@ -238,7 +253,8 @@ final class RainApi {
             }
             int code = parsed.optInt("code", NO_CODE);
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
-            trace.response(stage, account.id(), response.code(), code == NO_CODE ? null : code, elapsed);
+            trace.response(stage + " / " + account.server().host, account.id(), response.code(),
+                    code == NO_CODE ? null : code, elapsed);
             return new Reply(response, parsed);
         }
     }

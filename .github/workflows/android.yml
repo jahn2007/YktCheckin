@@ -56,6 +56,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/YktCheckin.apk dist/SHA256SUMS.txt \
+          apk="YktCheckin-${TAG}.apk"
+          checksum="SHA256SUMS-${TAG}.txt"
+          mv dist/YktCheckin.apk "dist/$apk"
+          (cd dist && sha256sum "$apk" > "$checksum")
+          gh release create "$TAG" "dist/$apk" "dist/$checksum" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "YktCheckin $TAG" \
             --notes '独立 Android 多账号签到测试 App。支持持续扫码、会话补登、人工验证交接和可导出的详细日志。此 APK 使用 CI 调试签名。'

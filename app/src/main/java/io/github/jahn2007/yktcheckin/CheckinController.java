@@ -1,0 +1,364 @@
+package io.github.jahn2007.yktcheckin;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+
+/** Owns the queue and account state on the UI thread. Workers receive immutable account snapshots. */
+final class CheckinController {
+    private static final int MAX_PENDING = 8;
+    private static final int ROUNDS_TO_SHOW = 24;
+
+    enum Status {
+        OK("已确认入课"), ALREADY("此前已在课堂"), UNCONFIRMED("入课待确认"),
+        FAILED("失败"), SKIPPED("跳过");
+
+        final String label;
+        Status(String label) { this.label = label; }
+    }
+
+    record Outcome(Status status, String message) {}
+
+    static final class Row {
+        Account account;
+        boolean busy;
+        String sessionStatus;
+        String lastResult = "";
+        int lastResultRound;
+        RainApi.Challenge challenge;
+        boolean loginRejected;
+
+        Row(Account account) {
+            this.account = account;
+            sessionStatus = account.session().isEmpty() ? "未登录" : "已保存会话";
+        }
+    }
+
+    static final class Round {
+        final int number;
+        final long scannedAt = System.currentTimeMillis();
+        final Map<String, Outcome> results = new LinkedHashMap<>();
+
+        Round(int number) { this.number = number; }
+    }
+
+    private record Task(Round round, String qr) {}
+
+    static final class Batch {
+        final List<String> accounts;
+        final Deque<Round> recent = new ArrayDeque<>();
+        final Set<String> seen = new HashSet<>();
+        final Map<String, Deque<Task>> pending = new LinkedHashMap<>();
+        volatile boolean stopped;
+        int rounds;
+        Task latest;
+
+        Batch(List<String> accounts) {
+            this.accounts = Collections.unmodifiableList(new ArrayList<>(accounts));
+            for (String id : accounts) pending.put(id, new ArrayDeque<>());
+        }
+    }
+
+    private interface Work<T> {
+        T run() throws Exception;
+    }
+
+    private final Map<String, Row> rows = new LinkedHashMap<>();
+    private final RainApi api;
+    private final Executor workers;
+    private final Executor ui;
+    private final Runnable changed;
+    private final Consumer<List<Account>> save;
+    private final Consumer<String> log;
+    private Batch batch;
+    private boolean closed;
+
+    CheckinController(List<Account> accounts, RainApi api, Executor workers, Executor ui,
+                      Runnable changed, Consumer<List<Account>> save, Consumer<String> log) {
+        for (Account account : accounts) rows.put(account.id(), new Row(account));
+        this.api = api;
+        this.workers = workers;
+        this.ui = ui;
+        this.changed = changed;
+        this.save = save;
+        this.log = log;
+    }
+
+    List<Row> rows() { return new ArrayList<>(rows.values()); }
+    Row row(String id) { return rows.get(id); }
+    Batch batch() { return batch; }
+
+    boolean put(Account account) {
+        Row old = row(account.id());
+        if (old != null && old.busy) return false;
+        for (Row row : rows.values()) {
+            Account other = row.account;
+            if (!other.id().equals(account.id()) && account.server() == other.server()
+                    && account.login().equals(other.login())) return false;
+        }
+        rows.put(account.id(), new Row(account));
+        persist();
+        changed.run();
+        return true;
+    }
+
+    boolean remove(String id) {
+        Row row = row(id);
+        if (row == null || row.busy) return false;
+        rows.remove(id);
+        persist();
+        changed.run();
+        return true;
+    }
+
+    void probe(List<String> ids) {
+        for (String id : ids) {
+            Row row = row(id);
+            if (row == null || row.busy || row.challenge != null) continue;
+            if (row.account.session().isEmpty()) {
+                row.sessionStatus = "未登录";
+                continue;
+            }
+            Account account = row.account;
+            row.sessionStatus = "正在检查会话";
+            run(row, () -> api.probe(account), profile -> {
+                row.account = account.authenticated(account.session(), profile);
+                row.sessionStatus = "会话有效";
+                persist();
+            }, error -> sessionError(row, error));
+        }
+        changed.run();
+    }
+
+    void repair(List<String> ids) {
+        for (String id : ids) {
+            Row row = row(id);
+            if (row == null || row.busy || row.challenge != null || !row.account.session().isEmpty()) continue;
+            login(row, null);
+        }
+    }
+
+    void login(String id) {
+        Row row = row(id);
+        if (row != null && !row.busy && row.challenge == null) login(row, null);
+    }
+
+    void completeChallenge(String id, RainApi.Challenge expected, RainApi.Proof proof) {
+        Row row = row(id);
+        if (row == null || row.busy || row.challenge != expected) return;
+        row.challenge = null;
+        login(row, proof);
+    }
+
+    private void login(Row row, RainApi.Proof proof) {
+        Account account = row.account;
+        row.loginRejected = false;
+        row.sessionStatus = "正在登录";
+        run(row, () -> api.login(account, proof), login -> {
+            for (Row other : rows.values()) {
+                if (other != row && other.account.server() == account.server()
+                        && other.account.uid().equals(login.profile().uid())) {
+                    row.sessionStatus = "该服务器已有相同 UID 的账号";
+                    row.loginRejected = true;
+                    return;
+                }
+            }
+            row.account = account.authenticated(login.session(), login.profile());
+            row.sessionStatus = "会话有效";
+            persist();
+            Deque<Task> queue = currentQueue(row);
+            if (queue != null) {
+                while (queue.size() > 1) {
+                    Task older = queue.removeFirst();
+                    result(batch, older.round(), row, Status.SKIPPED, "登录完成后使用最新码");
+                }
+            }
+        }, error -> {
+            sessionError(row, error);
+            if (row.challenge == null) {
+                row.loginRejected = error instanceof RainApi.Problem;
+                finishWaiting(row, errorText(error));
+            }
+        });
+    }
+
+    private void sessionError(Row row, Exception error) {
+        row.sessionStatus = errorText(error);
+        if (error instanceof RainApi.Problem p) {
+            row.challenge = p.challenge;
+            if (p.kind == RainApi.Failure.EXPIRED || p.kind == RainApi.Failure.IDENTITY) {
+                row.account = row.account.withoutSession();
+                persist();
+            }
+        }
+    }
+
+    void start(List<String> ids) {
+        batch = new Batch(ids);
+        for (String id : ids) {
+            Row row = row(id);
+            row.lastResult = "";
+            row.lastResultRound = 0;
+        }
+        log.accept("开始扫描，选中账号 " + ids.size());
+        changed.run();
+    }
+
+    void stop() {
+        if (batch == null || batch.stopped) return;
+        batch.stopped = true;
+        for (String id : batch.accounts) {
+            Deque<Task> queue = batch.pending.get(id);
+            while (!queue.isEmpty()) result(batch, queue.removeFirst().round(), row(id), Status.SKIPPED, "扫描已结束");
+        }
+        batch.seen.clear();
+        batch.latest = null;
+        log.accept("结束扫描，共 " + batch.rounds + " 轮");
+        changed.run();
+    }
+
+    void scanned(String qr) {
+        if (batch == null || batch.stopped || qr == null || qr.isEmpty() || !batch.seen.add(digest(qr))) return;
+        Round round = new Round(++batch.rounds);
+        batch.latest = new Task(round, qr);
+        batch.recent.addFirst(round);
+        while (batch.recent.size() > ROUNDS_TO_SHOW) batch.recent.removeLast();
+        log.accept("识别第 " + round.number + " 轮，派发 " + batch.accounts.size() + " 个账号");
+        for (String id : batch.accounts) {
+            Row row = row(id);
+            Deque<Task> queue = batch.pending.get(id);
+            if (row.loginRejected && row.account.session().isEmpty()) {
+                result(batch, round, row, Status.SKIPPED, "需重新登录");
+                continue;
+            }
+            if (row.challenge != null) {
+                while (!queue.isEmpty()) {
+                    result(batch, queue.removeFirst().round(), row, Status.SKIPPED, "等待人工验证");
+                }
+            }
+            if (queue.size() >= MAX_PENDING) {
+                result(batch, queue.removeFirst().round(), row, Status.SKIPPED, "等待过久，保留后续二维码");
+            }
+            queue.addLast(batch.latest);
+            advance(row);
+        }
+        changed.run();
+    }
+
+    private void advance(Row row) {
+        Deque<Task> queue = currentQueue(row);
+        if (queue == null || queue.isEmpty() || row.busy || row.challenge != null) return;
+        Account account = row.account;
+        if (account.session().isEmpty()) {
+            if (!row.loginRejected) login(row, null);
+            return;
+        }
+        Task task = queue.removeFirst();
+        Batch active = batch;
+        run(row, () -> {
+            if (active.stopped) return new Outcome(Status.SKIPPED, "扫描已结束");
+            String lesson = api.scan(account, task.qr());
+            if (active.stopped) return new Outcome(Status.SKIPPED, "扫描已结束");
+            try {
+                return switch (api.checkIn(account, lesson)) {
+                    case ADMITTED -> new Outcome(Status.OK, "服务端已返回课堂令牌");
+                    case ALREADY_ADMITTED -> new Outcome(Status.ALREADY, "服务端提示已参加课堂");
+                    case SUBMITTED -> new Outcome(Status.UNCONFIRMED, "签到已提交，未返回课堂令牌");
+                    case ALREADY_SIGNED -> new Outcome(Status.UNCONFIRMED, "服务端提示已签到，入课待确认");
+                };
+            } catch (java.io.IOException e) {
+                return new Outcome(Status.UNCONFIRMED, "签到请求结果未知（" + e.getClass().getSimpleName() + "）");
+            }
+        }, outcome -> result(active, task.round(), row, outcome.status(), outcome.message()), error -> {
+            result(active, task.round(), row, Status.FAILED, errorText(error));
+            if (error instanceof RainApi.Problem p && p.kind == RainApi.Failure.EXPIRED) {
+                sessionError(row, p);
+                if (batch == active && !active.stopped) login(row, null);
+            }
+        });
+    }
+
+    private void finishWaiting(Row row, String reason) {
+        Deque<Task> queue = currentQueue(row);
+        if (queue == null) return;
+        while (!queue.isEmpty()) result(batch, queue.removeFirst().round(), row, Status.FAILED, reason);
+    }
+
+    private Deque<Task> currentQueue(Row row) {
+        return batch == null || batch.stopped ? null : batch.pending.get(row.account.id());
+    }
+
+    private void result(Batch batch, Round round, Row row, Status status, String reason) {
+        if (row == null) return;
+        round.results.put(row.account.id(), new Outcome(status, reason));
+        if (this.batch == batch && round.number >= row.lastResultRound) {
+            row.lastResult = "第 " + round.number + " 轮 · " + reason;
+            row.lastResultRound = round.number;
+        }
+        log.accept("第 " + round.number + " 轮 / " + shortId(row.account.id()) + " / " + status.label + " / " + reason);
+    }
+
+    private <T> void run(Row row, Work<T> work, Consumer<T> success, Consumer<Exception> failure) {
+        row.busy = true;
+        changed.run();
+        workers.execute(() -> {
+            try {
+                T outcome = work.run();
+                ui.execute(() -> complete(row, () -> success.accept(outcome)));
+            } catch (Exception e) {
+                ui.execute(() -> complete(row, () -> {
+                    log.accept("账号 " + shortId(row.account.id()) + " / " + errorText(e));
+                    failure.accept(e);
+                }));
+            }
+        });
+    }
+
+    private void complete(Row row, Runnable update) {
+        if (closed) return;
+        row.busy = false;
+        update.run();
+        advance(row);
+        changed.run();
+    }
+
+    void close() {
+        closed = true;
+        if (batch != null) batch.stopped = true;
+        api.cancel();
+    }
+
+    private void persist() {
+        List<Account> accounts = new ArrayList<>();
+        for (Row row : rows.values()) accounts.add(row.account);
+        save.accept(accounts);
+    }
+
+    static String errorText(Exception error) {
+        if (error instanceof RainApi.Problem) return error.getMessage();
+        if (error instanceof java.io.IOException) return "网络请求失败（" + error.getClass().getSimpleName() + "）";
+        return "处理失败（" + error.getClass().getSimpleName() + "）";
+    }
+
+    static String shortId(String id) { return id.substring(0, Math.min(8, id.length())); }
+
+    private static String digest(String qr) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(qr.getBytes(StandardCharsets.UTF_8));
+            return java.util.Arrays.toString(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}

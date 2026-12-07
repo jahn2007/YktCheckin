@@ -1,0 +1,223 @@
+package io.github.jahn2007.yktcheckin;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+
+import okhttp3.Cookie;
+import okhttp3.HttpUrl;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+
+final class RainApi {
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final int NO_CODE = Integer.MIN_VALUE;
+
+    interface Trace {
+        void response(String stage, String accountId, int http, Integer code, long milliseconds);
+    }
+
+    enum Failure { EXPIRED, IDENTITY, CHALLENGE, REJECTED, RESPONSE }
+    enum Admission { ADMITTED, ALREADY_ADMITTED, SUBMITTED, ALREADY_SIGNED }
+
+    record Profile(String uid, String name) {}
+    record Login(String session, Profile profile) {}
+    record Proof(String ticket, String rand) {}
+    record Challenge(String appId) {}
+
+    static final class Problem extends Exception {
+        final Failure kind;
+        final Challenge challenge;
+
+        Problem(Failure kind, String message) {
+            this(kind, message, null);
+        }
+
+        Problem(Failure kind, String message, Challenge challenge) {
+            super(message);
+            this.kind = kind;
+            this.challenge = challenge;
+        }
+    }
+
+    private record Reply(Response response, JSONObject json) {
+        JSONObject data() { return json.optJSONObject("data"); }
+        int code() { return json.optInt("code", NO_CODE); }
+
+        String message() {
+            return json.optString("msg", json.optString("message", ""));
+        }
+
+        boolean ok() { return response.isSuccessful() && code() == 0; }
+
+        boolean expired() {
+            String text = message();
+            return response.code() == 401 || code() == 401 || text.contains("未登录")
+                    || text.contains("请登录") || text.contains("重新登录") || text.contains("会话失效");
+        }
+
+        String status() {
+            return "HTTP " + response.code() + (code() == NO_CODE ? "" : " / 业务码 " + code());
+        }
+    }
+
+    private final Trace trace;
+    private final OkHttpClient client;
+    private final Function<Account.Server, HttpUrl> origin;
+
+    RainApi(Trace trace) {
+        this(trace, new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+                .retryOnConnectionFailure(false).callTimeout(12, TimeUnit.SECONDS).build(),
+                server -> new HttpUrl.Builder().scheme("https").host(server.host).build());
+    }
+
+    RainApi(Trace trace, OkHttpClient client, Function<Account.Server, HttpUrl> origin) {
+        this.trace = trace;
+        this.client = client;
+        this.origin = origin;
+    }
+
+    void cancel() {
+        client.dispatcher().cancelAll();
+    }
+
+    Profile probe(Account account) throws IOException, Problem {
+        if (account.session().isEmpty()) throw new Problem(Failure.EXPIRED, "尚无会话");
+        Reply reply = request(account, account.session(), "会话检查", "v/course_meta/user_info", null);
+        if (reply.expired()) throw new Problem(Failure.EXPIRED, "会话失效");
+        JSONObject data = reply.data();
+        JSONObject profile = data == null ? null : data.optJSONObject("user_profile");
+        String uid = profile == null ? "" : string(profile, "user_id");
+        if (!reply.response().isSuccessful() || uid.isEmpty()) {
+            throw new Problem(Failure.RESPONSE, "会话无法确认（" + reply.status() + "）");
+        }
+        if (!account.uid().isEmpty() && !account.uid().equals(uid)) {
+            throw new Problem(Failure.IDENTITY, "返回的账号身份不匹配");
+        }
+        return new Profile(uid, string(profile, "name"));
+    }
+
+    Login login(Account account, Proof proof) throws IOException, Problem {
+        JSONObject body = json("type", 1, "phoneNumber", account.login(), "password", account.password(),
+                "email", "", "code", "", "pushDeviceId", "", "ticket", proof == null ? "" : proof.ticket(),
+                "rand", proof == null ? "" : proof.rand());
+        Reply reply = request(account, "", "账号登录", "api/v3/user/login/app", body);
+        if (reply.response().isSuccessful()) {
+            for (Cookie cookie : Cookie.parseAll(reply.response().request().url(), reply.response().headers())) {
+                if (!cookie.name().equals("sessionid") || cookie.value().isEmpty()
+                        || cookie.expiresAt() <= System.currentTimeMillis()) continue;
+                String session = cookie.value();
+                Account candidate = new Account(account.id(), account.server(), account.login(),
+                        account.password(), account.alias(), session, account.uid(), account.name(), 0);
+                return new Login(session, probe(candidate));
+            }
+        }
+
+        Challenge challenge = challenge(reply);
+        if (challenge != null) {
+            throw new Problem(Failure.CHALLENGE, "登录需要人工验证（" + reply.status() + "）", challenge);
+        }
+        throw new Problem(Failure.REJECTED, "未取得登录会话（" + reply.status() + "）");
+    }
+
+    String scan(Account account, String qr) throws IOException, Problem {
+        Reply reply = request(account, account.session(), "二维码解析", "api/v3/app/scan", json("url", qr));
+        if (reply.expired()) throw new Problem(Failure.EXPIRED, "解析时会话失效");
+        if (!reply.ok()) throw new Problem(Failure.REJECTED, "二维码解析失败（" + reply.status() + "）");
+        JSONObject data = reply.data();
+        String value = string(data, "value");
+        if (!"checkin".equals(string(data, "type")) || value.isEmpty()) {
+            throw new Problem(Failure.RESPONSE, "二维码没有返回签到课堂");
+        }
+        return value;
+    }
+
+    Admission checkIn(Account account, String lessonId) throws IOException, Problem {
+        Reply reply = request(account, account.session(), "签到提交", "api/v3/lesson/checkin",
+                json("source", 21, "lessonId", lessonId, "joinIfNotIn", true));
+        if (reply.expired()) throw new Problem(Failure.EXPIRED, "签到时会话失效");
+        if (reply.ok()) {
+            // The reference response carries a classroom token when the server grants admission.
+            return string(reply.data(), "lessonToken").isEmpty() ? Admission.SUBMITTED : Admission.ADMITTED;
+        }
+        if (reply.response().isSuccessful()) {
+            if (reply.message().contains("已参加") || reply.message().contains("已加入课堂")) {
+                return Admission.ALREADY_ADMITTED;
+            }
+            if (reply.message().contains("已签到")) return Admission.ALREADY_SIGNED;
+        }
+        throw new Problem(Failure.REJECTED, "签到未确认（" + reply.status() + "）");
+    }
+
+    private Reply request(Account account, String session, String stage, String path, JSONObject body)
+            throws IOException, Problem {
+        HttpUrl url = origin.apply(account.server()).newBuilder().addPathSegments(path).build();
+        Request.Builder request = new Request.Builder().url(url)
+                .header("User-Agent", "Android").header("Accept", "application/json")
+                .header("xtua", "client=app&tag=1.3.6&platform=Android")
+                .header("xtbz", "ykt").header("x-client", "app");
+        if (!session.isEmpty()) {
+            request.header("Cookie", "sessionid=" + session).header("sessionid", session);
+            if (!account.uid().isEmpty()) request.header("x-uid", account.uid());
+        }
+        if (body != null) request.post(RequestBody.create(body.toString(), JSON));
+        long startedAt = System.nanoTime();
+        try (Response response = client.newCall(request.build()).execute()) {
+            String responseText = response.body() == null ? "" : response.body().string();
+            JSONObject parsed;
+            try {
+                parsed = new JSONObject(responseText);
+            } catch (JSONException ignored) {
+                parsed = new JSONObject();
+            }
+            int code = parsed.optInt("code", NO_CODE);
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+            trace.response(stage, account.id(), response.code(), code == NO_CODE ? null : code, elapsed);
+            return new Reply(response, parsed);
+        }
+    }
+
+    private static Challenge challenge(Reply reply) {
+        JSONObject data = reply.data();
+        JSONObject config = data == null ? null : data.optJSONObject("captcha");
+        String appId = captchaAppId(config);
+        if (appId.isEmpty()) appId = captchaAppId(data);
+        if (appId.isEmpty()) appId = captchaAppId(reply.json());
+        if (!appId.isEmpty() || config != null || reply.message().contains("人机")
+                || reply.message().contains("腾讯验证码") || reply.message().contains("图形验证码")
+                || (data != null && data.optBoolean("needCaptcha"))) {
+            return new Challenge(appId);
+        }
+        return null;
+    }
+
+    private static String captchaAppId(JSONObject obj) {
+        for (String key : new String[]{"captchaAppId", "captcha_app_id", "CaptchaAppId", "captchaId", "appId", "appid"}) {
+            String value = string(obj, key);
+            if (value.matches("[0-9]{5,15}")) return value;
+        }
+        return "";
+    }
+
+    static String string(JSONObject object, String key) {
+        if (object == null || object.isNull(key)) return "";
+        Object value = object.opt(key);
+        return value instanceof String || value instanceof Number ? value.toString() : "";
+    }
+
+    private static JSONObject json(Object... pairs) {
+        JSONObject result = new JSONObject();
+        try {
+            for (int i = 0; i < pairs.length; i += 2) result.put((String) pairs[i], pairs[i + 1]);
+        } catch (JSONException e) {
+            throw new IllegalArgumentException(e);
+        }
+        return result;
+    }
+}
